@@ -3,7 +3,8 @@ import os
 import jwt
 import sqlite3
 import base64
-
+import uuid
+import time
 def b64url_uint(val):
 	b= val.to_bytes((val.bit_length() + 7) //8, "big")
 	return base64.urlsafe_b64encode(b).rstrip(b"=").decode("utf-8")
@@ -11,7 +12,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from datetime import datetime, timedelta
+from argon2 import PasswordHasher
 app = Flask(__name__)
+ph = PasswordHasher()
+request_times = []
 DB_FILE = "totally_not_my_privateKeys.db"
 fernet = Fernet(os.environ["NOT_MY_KEY"])
 def generate_key():
@@ -19,7 +23,9 @@ def generate_key():
 def init_db():
 	conn = sqlite3.connect(DB_FILE)
 	cursor = conn.cursor()
-	cursor.execute("""CREATE TABLE IF NOT EXISTS keys( kid INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB NOT NULL, exp INTEGER NOT NULL)""")
+	cursor.execute("""CREATE TABLE IF NOT EXISTS keys(kid INTEGER PRIMARY KEY AUTOINCREMENT, key BLOB, exp INTEGER)""")
+	cursor.execute("""CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQIE, password_hash TEXT, email TEXT)""")
+	cursor.execute("""CREATE TABLE IF NOT EXISTS auth_logs(id INTEGER PRIMARY KEY AUTOINCREMENT, request_ip TEXT, user_id INTEGER)""")
 	conn.commit()
 	conn.close()
 def store_key(private_key, exp_time):
@@ -59,8 +65,33 @@ def jwks():
 		pub = private_key.public_key().public_numbers()
 		jwk_keys.append({"kty": "RSA", "kid": str(kid), "use": "sig", "alg": "RS256", "n": b64url_uint(pub.n), "e": b64url_uint(pub.e)})
 	return jsonify({"keys": jwk_keys})
+@app.route("/register", methods=["POST"])
+def register():
+	data = request.get_json()
+	username = data.get("username")
+	email = data.get("email")
+	if not username or not email:
+		return jsonify({"error": "username and email required"}), 400
+	password = str(uuid.uuid4())
+	password_hash = ph.hash(password)
+	conn = sqlite3.connect(DB_FILE)
+	cursor = conn.cursor()
+	try:
+		cursor.execute("INSERT INTO users(username, password_hash, email) VALUES(?, ?, ?)",(username, password_hash, email))
+		conn.commit()
+	except sqlite3.IntegrityError:
+		conn.close()
+		returnjsonify({"error": "user already exists"}), 409
+	conn.close()
+	return jsonify({"password": password}), 201
 @app.route("/auth", methods=["POST"])
 def auth():
+	global request_times
+	current_time = time.time()
+	request_times = [t for t in request_times if current_time - t < 1]
+	if len(request_times) >= 10:
+		return jsonify({"error": "Too many requests"}), 429
+	request_times.append(current_time)
 	now = int(datetime.utcnow().timestamp())
 	use_expired = request.args.get("expired")
 	conn = sqlite3.connect(DB_FILE)
